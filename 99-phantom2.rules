@@ -1,0 +1,6 @@
+# EvoFox Phantom 2 (Amkette) — grant the seat user raw HID access
+# Device IDs recovered from the app's acceptance constants (.data @ VA 0x653008)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1440", TAG+="uaccess", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1e01", TAG+="uaccess", MODE="0660"
+# uinput for macro playback (X11 + Wayland)
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", MODE="0660"
