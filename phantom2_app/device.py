@@ -31,13 +31,15 @@ Commands (all verified against the decompiled senders):
   07 15 d0..d5      6-byte LED palette frame — FUN_004268c0.
   07 16 <m>         side-button bitmap in B3 (FUN_004268c0 sends B3=|7).
   07 17 hi lo       16-bit fire/repeat time — FUN_004484a0.
-  07 18 <op> ..     paged onboard memory — FUN_004392a0 bitfield:
-                    B2 = p6 | p5<<1 | p3<<2 | p4<<3 | p2<<4 | p1<<5, i.e.
-                    0x10 session start, 0x03 write byte (write+start),
-                    0x05 read byte (read+start), 0x09 commit (commit+start),
-                    0x00 end. B3=index, B4=offset&0xff, B5=(offset>>8)&3,
-                    B6=data byte, B7=count-1. One byte per call; read reply
-                    data arrives at B1 of the GetFeature reply (FUN_00428670).
+  07 18 <op> ..     paged onboard memory — FUN_004392a0 builds
+                    B2 = (p2<<4) + p6 + (p1<<5) + p3*4 + p4*8 + p5*2, i.e.
+                    0x10 session start (FUN_004287f0 unlock pair), 0x03
+                    write byte, 0x05 read byte, 0x09 commit, 0x00 end.
+                    B3 = byte offset within the block, B4/B5 = BLOCK index
+                    lo/hi, B6 = data byte, B7 = count-1 (FUN_00428740 /
+                    FUN_00428670). Read reply data arrives at B1 of the
+                    GetFeature reply (FUN_00428670); reads zero-prefill the
+                    range first (FUN_0043c770).
   5A/A5 record      per-profile onboard download record (FUN_00430a10):
                     [hdr][slot*32 + verflag][0xA5][PID lo][PID hi]
                     [VID lo][VID hi][0x10 | LED bits]; gen (PID) selects
@@ -141,6 +143,23 @@ def _hid_top_usage(data: bytes):
     return tlcs[0] if tlcs else (None, None)
 
 
+def _tlc_flags(tlcs) -> tuple:
+    """(has_config_write, has_config_read) — the vendor collections the
+    Windows app accepts, in EITHER declaration form:
+      * UsagePage 1 + Usage 0xFF01 / 0xFF00 — the HIDP_CAPS test in the
+        decompile (lines 24003/24017: caps.Usage==0xFFxx && caps.UsagePage==1)
+      * vendor page 0xFF01 / 0xFF00 + Usage 1 — the form this firmware
+        actually serves (user probe dump: tlcs=[... 0xff00/0x1 0xff01/0x1 ...])
+    """
+    wr = rd = False
+    for p, u in tlcs:
+        if (p, u) in ((0x01, 0xFF01), (0xFF01, 0x01)):
+            wr = True
+        if (p, u) in ((0x01, 0xFF00), (0xFF00, 0x01)):
+            rd = True
+    return wr, rd
+
+
 class Phantom2Device:
     def __init__(self, path: str, vid: int, pid: int):
         self.path = path
@@ -181,10 +200,10 @@ class Phantom2Device:
                     vid, pid = int(parts[1], 16), int(parts[2], 16)
                 except ValueError:
                     pass
-            # Windows acceptance: two vendor collections on page 1 — 0xFF01
-            # is the WRITE (config command) collection, 0xFF00 the READ one.
-            cfg_wr = (0x01, 0xFF01) in tlcs
-            cfg_rd = (0x01, 0xFF00) in tlcs
+            # Windows acceptance: two vendor collections — 0xFF01 is the
+            # WRITE (config command) collection, 0xFF00 the READ one. Both
+            # declaration forms accepted (see _tlc_flags).
+            cfg_wr, cfg_rd = _tlc_flags(tlcs)
             out.append({"node": os.path.join(dev_root, os.path.basename(devdir)),
                         "vid": vid, "pid": pid, "name": name, "phys": phys,
                         "vendor": cfg_wr, "vendor_read": cfg_rd, "tlcs": tlcs,
@@ -371,8 +390,13 @@ class Phantom2Device:
 
     # ---- session / handshake (FUN_00418890 + FUN_004287f0) -----------------
     def handshake(self) -> None:
-        """07 18 session unlock pair, then 07 20 (exact decompile order)."""
-        self.send(0x18, bytes(6))                      # B2=0x10: session start
+        """Session pair, then 07 20 — exact decompile order (FUN_00418890:
+        FUN_004287f0 then the 07 20 packet). FUN_004392a0(0,1,0,...) builds
+        B2 = param_2<<4 = 0x10 = SESSION START (write unlock); the 07 18 00
+        packet is session END. Sending 0x00 here instead of 0x10 never
+        unlocked config mode — reads still answered, every setter packet
+        was silently dropped by the firmware."""
+        self.send(0x18, bytes([0x10]))                 # B2=0x10: session start
         time.sleep(0.005)
         self.send(0x00, bytes(6))                      # session end
         time.sleep(0.01)
@@ -392,38 +416,58 @@ class Phantom2Device:
         return self.recv()
 
     # ---- 07 18 paged onboard memory (FUN_004392a0 / FUN_00428740 / _28670) --
+    # FUN_004392a0 builds B2 = (p2<<4) + p6 + (p1<<5) + p3*4 + p4*8 + p5*2 and
+    # B3 = p8, B4/B5 = p7 lo/hi, B6 = p10, B7 = p9. The callers put the BLOCK
+    # INDEX in p7 (B4/B5) and the per-BYTE OFFSET in p8 (B3):
+    #   write  FUN_00428740: 07 18 03 [byte_off] [idx_lo] [idx_hi] [data] [n-1]
+    #   commit               : 07 18 09 [0] [idx_lo] [idx_hi] [0] [n-1]
+    #   end                  : 07 18 00 [0] [idx_lo] [idx_hi] [0] [0]
+    #   read   FUN_00428670:  07 18 05 [byte_off] [idx_lo] [idx_hi] [0] [n-1]
+    #                         reply data byte at B1 (DAT_00659489)
     def memory_write(self, index: int, data: bytes, offset: int = 0) -> None:
-        """Write loop: one 07 18 03 call per byte (B7 = count-1 constant),
-        then 07 18 09 commit, then 07 18 00 end. Session unlock (0x10) is
-        part of handshake(), mirroring the decompiled flow."""
+        """FUN_00428740 write block: per-byte 07 18 03 (no inter-byte sleep),
+        Sleep(4), commit 07 18 09, Sleep(2), end 07 18 00 (B4 = index)."""
         count = len(data)
+        idx_lo, idx_hi = index & 0xFF, (index >> 8) & 0xFF
         for i, byte in enumerate(data):
-            off = offset + i
-            self.send(0x03, bytes([index & 0xFF, off & 0xFF,
-                                   (off >> 8) & 0x03, byte & 0xFF, count - 1]))
+            self.send(0x03, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+                                   byte & 0xFF, count - 1]))
         time.sleep(0.004)
-        self.send(0x09, bytes([index & 0xFF, 0, 0, 0, count - 1]))   # commit
+        self.send(0x09, bytes([0, idx_lo, idx_hi, 0, count - 1]))
         time.sleep(0.002)
-        self.send(0x00, bytes(6))                                    # end
+        self.send(0x00, bytes([0, 0, idx_lo, idx_hi, 0, 0]))
 
     def memory_read(self, index: int, count: int, offset: int = 0) -> bytes:
-        """Read loop: 07 18 05 per byte, reply data at B1 (FUN_00428670)."""
+        """FUN_00428670 read block: first FUN_0043c770 zero-writes the same
+        range (07 18 03 data=0, Sleep(2) per byte) and ends with B4 = index;
+        then the 07 18 05 loop (Sleep(2), GetFeature) — data at reply[1];
+        all-zero end packet."""
+        count = max(1, count)
+        idx_lo, idx_hi = index & 0xFF, (index >> 8) & 0xFF
+        for i in range(count):                         # FUN_0043c770 prefill
+            self.send(0x03, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+                                   0, count - 1]))
+            time.sleep(0.002)
+        time.sleep(0.002)
+        self.send(0x00, bytes([0, 0, idx_lo, idx_hi, 0, 0]))
         out = bytearray()
         for i in range(count):
-            off = offset + i
-            self.send(0x05, bytes([index & 0xFF, off & 0xFF,
-                                   (off >> 8) & 0x03, 0, count - 1]))
+            self.send(0x05, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+                                   0, count - 1]))
             time.sleep(0.002)
             out.append(self.recv()[1])
         time.sleep(0.002)
         self.send(0x00, bytes(6))
         return bytes(out)
 
-    def download_record(self, profile: int, ver_flag: int = 0, led_bits: int = 0):
-        """FUN_00430a10 per-profile 8-byte record (gen-dependent 0x5A/0xA5)."""
+    def download_record(self, profile: int, ver_flag: int = 0, led_bits: int = 0,
+                        active_slot: int = 0):
+        """FUN_00430a10 per-profile 8-byte record (gen-dependent 0x5A/0xA5).
+        Byte 7 also carries (DAT_006bedf6 & 3) — presumably the active slot
+        at save time (LOW confidence)."""
         hdr = (0x5A if self.gen == 0 else 0xA5)        # gen1 hdr by VER_SEL flag
-        b7 = 0x10 + ((led_bits & 1) << 5) + (((led_bits >> 1) & 1) << 6) + \
-            (((led_bits >> 2) & 1) << 7)
+        b7 = 0x10 + (active_slot & 3) + ((led_bits & 1) << 5) + \
+            (((led_bits >> 1) & 1) << 6) + (((led_bits >> 2) & 1) << 7)
         return bytes([
             hdr,
             ((profile & 3) << 5) | (ver_flag & 0x1F),
@@ -435,15 +479,26 @@ class Phantom2Device:
 
     # ---- live setters (decompiled senders) ---------------------------------
     def set_button_function(self, button_code: int, fn: int) -> None:
-        """07 10 <btn> <fn> — FUN_00448520 (fn 0x12 or >0x28 clears to 0)."""
+        """07 10 <hw-code> <fn> — FUN_00448520 is CLEARS-ONLY: it sends
+        B3 = 0 when fn == 0x12 or fn > 0x28 and sends NOTHING for valid
+        functions (B2 = button table DAT_00659c74[button]). Real function
+        assignment lives in onboard memory (not recovered) — do not call
+        this expecting to set a function; only clears go out."""
         fn = fn & 0xFF
         if fn == 0x12 or fn > 0x28:
-            fn = 0
-        self.send(0x10, bytes([button_code & 0xFF, fn]))
+            self.send(0x10, bytes([button_code & 0xFF, 0]))
 
     def set_dpi_stage(self, value: int) -> None:
-        """07 10 01 <v> — FUN_0044af00 (LOW confidence meaning)."""
+        """07 10 01 <v> — FUN_0044af00 (B2=1, B3=value; LOW confidence)."""
         self.send(0x10, bytes([0x01, value & 0xFF]))
+
+    def set_dpi_xy(self, value: int, delta: int = 0) -> None:
+        """07 0B — UI handler near decompile line 20890: B2/B3 = 16-bit
+        value, B4/B5 = 16-bit signed delta (cases 5/6 negate), B6 = B7 = 0.
+        Semantics LOW confidence (likely DPI resolution + applied delta);
+        exposed but not used by push_config."""
+        self.send(0x0B, bytes([(value >> 8) & 0xFF, value & 0xFF,
+                               (delta >> 8) & 0xFF, delta & 0xFF, 0, 0]))
 
     def set_macro_mode(self, mode: int) -> None:
         """07 11 — B2 = 0 soft / 2 hardware (FUN_0044b880)."""
@@ -460,21 +515,23 @@ class Phantom2Device:
         self.send(0x14, bytes([((stage & 7) << 5) | (c1 & 0x0F),
                                ((c2 & 0x0F) << 4) | (c3 & 0x0F)]))
 
-    def set_led_effect(self, mode: int, flag7: bool = False, direction: int = 0,
-                       sub: int = 0, n: int = 0, extra: int = 0,
-                       usb_speed: int = 0, symmetry_a: int = 0,
-                       symmetry_b: int = 0, brightness: int = 0x0B,
-                       cycle: int = 0x3FFF) -> None:
-        """07 13 — FUN_00448380 byte layout:
-        B2 = (auto<<7)|mode, B3 = (p<<7)|(dir<<4)|(sub<<3)|(n&7),
-        B4 = (usb_speed&3)<<4 | a010<<7 | a014<<6 | extra&0x0F,
-        B5 = brightness (0x0b default), B6/B7 = cycle time (0x3fff seen)."""
-        b2 = (0x80 if flag7 else 0) | (mode & 0x7F)
-        b3 = ((direction & 1) << 7) | ((direction & 7) << 4) | \
+    def set_led_effect(self, mode: int, auto: bool = True, direction: int = 0,
+                       sub: int = 0, n: int = 0, usb_speed: int = 0,
+                       symmetry_a: int = 0, symmetry_b: int = 0,
+                       speed_idx: int = 7, cycle: int = 0x4002) -> None:
+        """07 13 — FUN_00448380 body verified:
+        B2 = (DAT_00653064<<7 = 1) | mode,
+        B3 = (auto<<7) | (direction&7)<<4 | (sub&1)<<3 | (n&7),
+        B4 = (symmetry_a<<7) | (symmetry_b<<6) | (usb_speed&3)<<4 | 0x0B
+             (DAT_0065935c constant low nibble),
+        B5 = speed index &7 (the UI brightness control maps here),
+        B6/B7 = cycle time (0x4002 at the verified call site)."""
+        b2 = 0x80 | (mode & 0x7F)
+        b3 = ((1 if auto else 0) << 7) | ((direction & 7) << 4) | \
             ((sub & 1) << 3) | (n & 7)
-        b4 = ((usb_speed & 3) << 4) | ((symmetry_a & 1) << 7) | \
-            ((symmetry_b & 1) << 6) | (extra & 0x0F)
-        self.send(0x13, bytes([b2, b3, b4, brightness & 0xFF,
+        b4 = ((symmetry_a & 1) << 7) | ((symmetry_b & 1) << 6) | \
+            ((usb_speed & 3) << 4) | 0x0B
+        self.send(0x13, bytes([b2, b3, b4, speed_idx & 7,
                                (cycle >> 8) & 0x03, cycle & 0xFF]))
 
     def set_led_frame(self, palette: bytes) -> None:
@@ -487,41 +544,36 @@ class Phantom2Device:
 
     # ---- config sync --------------------------------------------------------
     def push_config(self, cfg, deep: bool = False) -> None:
-        """Live packet sync for one APPLY (order follows the decompiled
-        apply path FUN_00430060/FUN_0042d4b0): LED effect, DPI colors, fire
-        time, macro mode, per-button functions, then a state read.
+        """Live packet sync for one APPLY. ONLY the ACTIVE profile is pushed:
+        every live setter acts on the active profile (DAT_006bede0) and the
+        app switches profiles on-device — looping over all profiles here
+        would overwrite the active one repeatedly. Button-function assignment
+        is NOT sent live (FUN_00448520 is clears-only, see its docstring).
         deep=True additionally writes the per-profile 0x5A/0xA5 records to
-        onboard memory (FUN_00430a10 download) — causes device re-enumeration.
+        onboard memory (FUN_00430a10 download) — causes re-enumeration.
         """
         self.handshake()
         self.prime()
         state = self.state_read()
-        _trace(f"state {state.hex(' ')}")
-        for p in range(cfg.profile_count):
-            led = cfg.led_state(p)
-            self.set_led_effect(
-                led["type"], flag7=bool(led.get("auto", 1)),
-                direction=led.get("direction", 0), brightness=led["bright"],
-                cycle=led["cycle_time"])
-            for stage, d in enumerate(cfg.dpi_table(p)):
-                if d["enabled"]:
-                    r, g, b = d["rgb"]
-                    self.set_dpi_color(stage, r, g, b)
-            self.set_fire_time(cfg.get_int(f"Config{p}", "FIRE_TIME", 50))
-            self.set_macro_mode(cfg.get_int(f"Config{p}", "SOFT_HARD_MAC", 0))
-            for key, fn in cfg.button_functions(p).items():
-                try:
-                    btn = int(key[1:]) + 1              # K0..K10 → wire code (LOW:
-                except ValueError:                      #  table unrecovered)
-                    continue
-                if fn:
-                    self.set_button_function(btn, fn)
-            if deep:
-                rec = self.download_record(p)
-                self.memory_write(p, rec)
+        slot = (state[6] >> 2) & 3                     # FUN_0042d4b0 decode
+        _trace(f"state {state.hex(' ')} slot {slot}")
+        led = cfg.led_state(slot)
+        self.set_led_effect(
+            led["type"], auto=bool(led.get("auto", 1)),
+            direction=led.get("direction", 0), speed_idx=led["bright"],
+            cycle=led["cycle_time"])
+        for stage, d in enumerate(cfg.dpi_table(slot)):
+            if d["enabled"]:
+                r, g, b = d["rgb"]
+                self.set_dpi_color(stage, r, g, b)
+        self.set_fire_time(cfg.get_int(f"Config{slot}", "FIRE_TIME", 50))
+        self.set_macro_mode(cfg.get_int(f"Config{slot}", "SOFT_HARD_MAC", 0))
         if deep:
-            self.send(0x20)                             # commit side-effect:
-            self.state_read()                           # device re-enumerates
+            for p in range(cfg.profile_count):
+                rec = self.download_record(p)
+                self.memory_write(p, rec)              # LOW conf block index
+            self.send(0x20)                            # commit side-effect:
+            self.state_read()                          # device re-enumerates
 
     def close(self):
         try:

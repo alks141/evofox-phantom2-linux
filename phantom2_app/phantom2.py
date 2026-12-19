@@ -422,10 +422,10 @@ def main(argv=None):
         working = []
         for c in cands:
             tag = f"{c['node']} ({c['vid']:04x}:{c['pid']:04x})"
-            tlcs = c.get("tlcs") or []
-            if (0x01, 0xFF01) in tlcs:
+            cfg_wr, cfg_rd = device_mod._tlc_flags(c.get("tlcs") or [])
+            if cfg_wr:
                 tag += "  <config 0xFF01 — command channel>"
-            elif (0x01, 0xFF00) in tlcs:
+            elif cfg_rd:
                 tag += "  <read 0xFF00>"
             elif c.get("vendor") is False:
                 tag += "  (input interface)"
@@ -442,6 +442,13 @@ def main(argv=None):
                 slot = (state[6] >> 2) & 3
                 print(f"[probe] {tag}  handshake OK, state {state.hex(' ')} "
                       f"(profile slot {slot})")
+                if cfg_wr:                         # read-back proves the
+                    try:                           # UNLOCKED session path
+                        mem = dev.memory_read(0x18, 8)   # app reads block 0x18
+                        print(f"[probe] {tag}  onboard block 0x18 [0..7]: "
+                              + mem.hex(" "))
+                    except Exception as e:
+                        print(f"[probe] {tag}  onboard read FAILED: {e}")
                 working.append((dev, c))
             except Exception as e:                 # any per-candidate failure
                 dev.close()                        #  must not kill the probe

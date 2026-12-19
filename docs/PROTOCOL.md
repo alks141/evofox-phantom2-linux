@@ -11,17 +11,29 @@ The real device confirms the analysis: `30fa:1440`, Product **"USB GAMING MOUSE 
 Manufacturer **"INSTANT"**, two HID interfaces —
 `0003:30FA:1440.x002` input0 **hidraw0** (mouse) and `0003:30FA:1440.x003`
 input1 **hidraw1** ("… **Keyboard**", also hiddev0). The config interface is
-the **second one** (hidraw1) and it hosts **three top-level collections**:
-keyboard, plus two vendor ones the Windows app opens as separate handles
-(decompiled enumeration, callers of FUN_00429670/HidP_GetCaps, ~line 24003):
-UsagePage 1 + **Usage 0xFF00 → GENERIC_READ handle** `DAT_006597d4`
-(interrupt-IN reports), UsagePage 1 + **Usage 0xFF01 → GENERIC_WRITE handle**
-`DAT_006597d0` — and ALL `07 XX` feature reports go through `DAT_006597d0`,
-i.e. the **0xFF01 collection**. On Linux both collections live on the same
-hidraw node; `device.py::find()` picks the node whose report descriptor
-contains 0xFF01. Note the observed 5-second disconnect/reconnect cycles when
-settings are pushed — config commit causes re-enumeration, so reopen the
-device after saves (the port does).
+the **second one** (hidraw1); its real report descriptor carries **five
+top-level collections** (user probe dump: `tlcs=[0x1/0x6 0xc/0x1 0xff00/0x1
+0xff01/0x1 0x1/0x80]`) — keyboard, consumer control, **vendor page 0xFF00
+usage 1**, **vendor page 0xFF01 usage 1**, system control. The decompile's
+enumeration (FUN_00429670 callers, ~lines 24003/24017) tests
+`HIDP_CAPS.Usage==0xFF00/0xFF01 && UsagePage==1` for the two handles it
+opens — the firmware evidently serves a different declaration form to
+Windows than to Linux, so the port accepts BOTH forms (`device._tlc_flags`):
+`0xFF01` = WRITE/command collection (`DAT_006597d0`, all `07 XX` reports),
+`0xFF00` = READ collection (`DAT_006597d4`, interrupt-IN reports).
+
+**Session gate (critical):** the handshake FUN_00418890 = FUN_00427a30
+(tray icon, no HID) → **FUN_004287f0 session pair** → `07 20` packet.
+FUN_004392a0 builds `B2 = param_2<<4 + param_6 + param_1<<5 + param_3*4 +
+param_4*8 + param_5*2`; the session pair is `FUN_004392a0(0,1,0,…)` →
+`07 18 10 …` (**session start = write unlock**), Sleep(5), `07 18 00 …`
+(session end). Without the `0x10` unlock the firmware still answers reads
+(state replies look normal!) but silently drops every setter packet — an
+early port bug did exactly that and APPLY appeared to do nothing.
+
+Note the observed 5-second disconnect/reconnect cycles when settings are
+pushed — config commit causes re-enumeration, so reopen the device after
+saves (the port does).
 
 ## 1. Transport
 
@@ -40,16 +52,17 @@ device after saves (the port does).
 | Cmd | Packet | Meaning | Sender | Confidence |
 |---|---|---|---|---|
 | 0x20 | `07 20 00 00 00 00 00 00` | Handshake / enter-config on device open | FUN_00418890 | high bytes, med meaning |
-| 0x10 | `07 10 <fn>` | Button function code 1..41 (K0..K10) | FUN_00448520 (loop in FUN_00430060) | high |
+| 0x10 | `07 10 <hw-code> <fn>` | **Clears-only**: sends B3=0 when fn==0x12 or fn>0x28; valid fn values are NEVER sent (B2 = button table DAT_00659c74[button]) — assignment lives in onboard memory | FUN_00448520 | high (verified body) |
 | 0x10 | `07 10 01 <v>` | Candidate DPI-stage / polling setter | FUN_0044af00, FUN_0044b4a0 | low |
+| 0x0B | `07 0B v_hi v_lo d_hi d_lo 00 00` | 16-bit value + signed delta setter (UI cases 5/6 negate delta) — likely DPI resolution; not used by APPLY | UI handler ~line 20890 | med bytes, low meaning |
 | 0x11 | `07 11 <m>` | Macro mode: 0=soft (app), 2=hardware (onboard) | FUN_0044b880 | med-high |
-| 0x13 | `07 13 B2..B7` | LED effect: B2=(flag<<7)\|7col_mask, B3=(mode<<7)\|(dir<<4)\|flags, B5=brightness (def 0x0b), B6/B7=cycle time | FUN_00448380, FUN_00474860 | med-high |
+| 0x13 | `07 13 B2..B7` | LED effect (verified body): B2=(global DAT_00653064<<7=1)\|mode, B3=(auto<<7)\|(dir&7)<<4\|(sub&1)<<3\|(n&7), B4=(symA<<7)\|(symB<<6)\|(usb&3)<<4\|**0x0B** (DAT_0065935c), B5=speed index &7 (UI brightness maps here), B6/B7=cycle (0x4002 seen) | FUN_00448380 | high bytes |
 | 0x14 | `07 14 (stage<<5)\|r\|(g<<4)\|(b...)` | Per-DPI-stage 4-bit RGB | FUN_00448180, FUN_00474590 | high |
 | 0x15 | `07 15 d0..d5` | 6-byte page write / live LED frame | FUN_00422570 | med |
 | 0x16 | `07 16 <mask>` | Side-LED / button-bitmap (bit0=F1, bit1=F3, bit2=F2) | FUN_00418890, FUN_004268c0 | high |
 | 0x17 | `07 17 hi lo` | 16-bit fire/double-click time (ms) | FUN_004484a0 | med |
-| 0x18 | `07 18 <op> ...` | Paged onboard memory: **03**=write page, **05**=read, **0A**=commit, **10**=session start, **00**=end | FUN_004392a0, read FUN_00428670/FUN_0043c770, write FUN_00428740 | high mechanism, page map open |
-| 0x0B | `07 0B dx_hi dx_lo dy_hi dy_lo` | Macro mouse-move upload (quadrant sign coding) | FUN_00422570 | med |
+| 0x18 | `07 18 <op> ...` | Paged onboard memory (FUN_004392a0: B2=(p2<<4)+p6+(p1<<5)+p3*4+p4*8+p5*2): **10**=session start/unlock, **03**=write byte, **05**=read byte, **09**=commit, **00**=end. **B3 = byte offset in block, B4/B5 = block index lo/hi**, B6 = data, B7 = count-1. Reads zero-prefill the range first (FUN_0043c770); read data at reply B1 | FUN_004392a0, FUN_00428740, FUN_00428670/FUN_0043c770 | high (verified callers) |
+| — | record byte 7 | `0x10 + (active_slot & 3) + LED bits<<5..7` (DAT_006bedf6 & 3 term) | FUN_00430a10 | med |
 
 ## 3. Sequences (from decompiled flow)
 
