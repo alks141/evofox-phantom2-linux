@@ -398,7 +398,7 @@ class Phantom2Device:
         was silently dropped by the firmware."""
         self.send(0x18, bytes([0x10]))                 # B2=0x10: session start
         time.sleep(0.005)
-        self.send(0x00, bytes(6))                      # session end
+        self.send(0x18, bytes(6))                      # B2=0x00: session end
         time.sleep(0.01)
         self.send(0x20)                                # FUN_00418890: B2=B3=0
 
@@ -416,26 +416,26 @@ class Phantom2Device:
         return self.recv()
 
     # ---- 07 18 paged onboard memory (FUN_004392a0 / FUN_00428740 / _28670) --
-    # FUN_004392a0 builds B2 = (p2<<4) + p6 + (p1<<5) + p3*4 + p4*8 + p5*2 and
-    # B3 = p8, B4/B5 = p7 lo/hi, B6 = p10, B7 = p9. The callers put the BLOCK
-    # INDEX in p7 (B4/B5) and the per-BYTE OFFSET in p8 (B3):
-    #   write  FUN_00428740: 07 18 03 [byte_off] [idx_lo] [idx_hi] [data] [n-1]
-    #   commit               : 07 18 09 [0] [idx_lo] [idx_hi] [0] [n-1]
-    #   end                  : 07 18 00 [0] [idx_lo] [idx_hi] [0] [0]
-    #   read   FUN_00428670:  07 18 05 [byte_off] [idx_lo] [idx_hi] [0] [n-1]
-    #                         reply data byte at B1 (DAT_00659489)
+    # FUN_004392a0 sets DAT_00659488=7, DAT_00659489=0x18 (B1 = CMD 0x18) and
+    # B2 = (p2<<4) + p6 + (p1<<5) + p3*4 + p4*8 + p5*2 = OP byte; B3 = p8
+    # (per-BYTE OFFSET), B4/B5 = p7 lo/hi (block byte address), B6 = p10
+    # (data), B7 = p9 (count-1). So every packet is
+    #   07 18 <op> [byte_off] [addr_lo] [addr_hi] [data] [count-1]
+    # with op: 0x10 session start, 0x03 write byte, 0x05 read byte,
+    # 0x09 commit, 0x00 end. (An earlier port revision put the op in B1 —
+    # the firmware ignores such packets; caught by the wire-sequence tests.)
     def memory_write(self, index: int, data: bytes, offset: int = 0) -> None:
         """FUN_00428740 write block: per-byte 07 18 03 (no inter-byte sleep),
         Sleep(4), commit 07 18 09, Sleep(2), end 07 18 00 (B4 = index)."""
         count = len(data)
         idx_lo, idx_hi = index & 0xFF, (index >> 8) & 0xFF
         for i, byte in enumerate(data):
-            self.send(0x03, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+            self.send(0x18, bytes([0x03, (offset + i) & 0xFF, idx_lo, idx_hi,
                                    byte & 0xFF, count - 1]))
         time.sleep(0.004)
-        self.send(0x09, bytes([0, idx_lo, idx_hi, 0, count - 1]))
+        self.send(0x18, bytes([0x09, 0, idx_lo, idx_hi, 0, count - 1]))
         time.sleep(0.002)
-        self.send(0x00, bytes([0, 0, idx_lo, idx_hi, 0, 0]))
+        self.send(0x18, bytes([0x00, 0, idx_lo, idx_hi, 0, 0]))
 
     def memory_read(self, index: int, count: int, offset: int = 0) -> bytes:
         """FUN_00428670 read block: first FUN_0043c770 zero-writes the same
@@ -445,19 +445,19 @@ class Phantom2Device:
         count = max(1, count)
         idx_lo, idx_hi = index & 0xFF, (index >> 8) & 0xFF
         for i in range(count):                         # FUN_0043c770 prefill
-            self.send(0x03, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+            self.send(0x18, bytes([0x03, (offset + i) & 0xFF, idx_lo, idx_hi,
                                    0, count - 1]))
             time.sleep(0.002)
         time.sleep(0.002)
-        self.send(0x00, bytes([0, 0, idx_lo, idx_hi, 0, 0]))
+        self.send(0x18, bytes([0x00, 0, idx_lo, idx_hi, 0, 0]))
         out = bytearray()
         for i in range(count):
-            self.send(0x05, bytes([((offset + i) & 0xFF), idx_lo, idx_hi,
+            self.send(0x18, bytes([0x05, (offset + i) & 0xFF, idx_lo, idx_hi,
                                    0, count - 1]))
             time.sleep(0.002)
             out.append(self.recv()[1])
         time.sleep(0.002)
-        self.send(0x00, bytes(6))
+        self.send(0x18, bytes(6))
         return bytes(out)
 
     def download_record(self, profile: int, ver_flag: int = 0, led_bits: int = 0,
@@ -574,6 +574,211 @@ class Phantom2Device:
                 self.memory_write(p, rec)              # LOW conf block index
             self.send(0x20)                            # commit side-effect:
             self.state_read()                          # device re-enumerates
+
+    # ---- full onboard-memory image download (FUN_00430a10, verified) --------
+    # The real APPLY writes a ~600-byte image through the paged 07 18 channel:
+    # per-profile button-slot table, DPI/LED/polling config record, RGB pages,
+    # macro directory, mapping table. Layout decoded from FUN_00430a10
+    # (decompile 27789–30020) + call-site disassembly (FUN_00428740 args).
+    # Byte addresses are the B4/B5 "block index" of memory_write; B3 is the
+    # per-byte offset. Record order and marker bytes follow the app exactly.
+    DPI_HW_CODES = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+                    0x0A, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13,
+                    0x14, 0x15, 0x16, 0x17, 0x18]          # DAT_0065306c (23)
+    DPI_VALUES = [200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 2000,
+                  2400, 3200, 4000, 4800, 5600, 6400, 7200, 8000, 8800,
+                  9600, 10400, 11200, 12800]              # FUN_00412b30 slider
+    USB_SPEED_MASK = (0x00, 0x01, 0x03, 0x07)             # DAT_00659c56
+
+    @classmethod
+    def dpi_index_from_ini(cls, v: int) -> int:
+        """config.ini DPI_SETn stores the slider INDEX (0..22, loader
+        FUN_0043e020 → DAT_0065a1d0). Values >22 are legacy DPI numbers —
+        map them back to the index (kept compatible with older port writes)."""
+        if 0 <= v < len(cls.DPI_HW_CODES):
+            return v
+        try:
+            return cls.DPI_VALUES.index(v)
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def device_func_code(v: int) -> int:
+        """UI function code → device slot code (FUN_00430a10 28140–28310)."""
+        v = int(v) & 0xFFFFFFFF
+        if 1 <= v <= 6:
+            return v                                      # direct hw codes
+        if v == 0x0F:
+            return 0x15                                   # LED mode switch
+        if v == 0x12:
+            return 0x14                                   # macro replay marker
+        if v < 0x13:
+            return v - 5                                  # Extend..Fn → 2..13
+        if 0x13 <= v <= 0x16:
+            return v + 4                                  # profile switch 0x17..0x1A
+        if 0x17 <= v <= 0x20:
+            return 0x0F                                   # media class
+        if 0x32 <= v <= 0xFF:
+            return 0x1F                                   # hardware macro class
+        if v == 30000:
+            return 0x0A
+        if v == 40000:
+            return 0x16
+        if 30001 <= v <= 30004:
+            return (0x00, 0x10, 0x1B, 0x1C)[v - 30001]
+        return 0x00                                      # unassigned / soft macro
+
+    def _apply_page(self, addr: int, data) -> None:
+        self.memory_write(addr, bytes(data))
+
+    def apply_image(self, cfg) -> None:
+        """Full config download exactly like the Windows APPLY
+        (FUN_00422970 worker → FUN_00430a10): handshake, session unlock
+        (in handshake), then every record below, then the closing session
+        pair (FUN_004287f0) that commits the image.
+
+        Limitations vs the app (documented in docs/PROTOCOL.md §3):
+        hardware-macro event streams are not encoded yet — the macro
+        directory is written empty (matching a no-macro profile), and the
+        per-button DPI-cycle stage nibbles (0x98) are zeroed (app default).
+        """
+        def _cfg_for(prof: int):
+            sec = f"Config{prof}"
+            led = cfg.led_state(prof)
+            fire = max(8, min(300, cfg.get_int(sec, "FIRE_TIME", 50)))
+            usb_idx = cfg.get_int(sec, "USB_SPEED", 0) & 3
+            dpi_level = self.dpi_index_from_ini(
+                cfg.get_int(sec, "DPI_LEVEL", 1))
+            dpi = cfg.dpi_table(prof)
+            en_bits = 0
+            for i, d in enumerate(dpi):
+                if d["enabled"]:
+                    en_bits |= 1 << i
+            keynum = max(0, min(13, cfg.get_int(
+                "KEYNUM", "KeyNum", cfg.get_int("KEYZUM", "KeyNum", 8))))
+            return sec, led, fire, usb_idx, dpi_level, dpi, en_bits, keynum
+
+        sec, led, fire, usb_idx, dpi_level, dpi, en_bits, keynum = \
+            _cfg_for(cfg.current_profile)
+
+        def slot_code(prof: int, slot: int) -> int:
+            """Device code for button slot `slot` (1-based) in a profile.
+            Key naming: the Windows app writes 1-based K1..K9 keys, the older
+            port writes 0-based K0..K10 — detect the scheme by checking K0
+            (its value may legitimately be 0 = No Function, so the probe is
+            existence-based). Slots beyond KeyNum are unassigned = 0."""
+            i = slot - 1
+            if 0 <= i < keynum:
+                s = f"Config{prof}"
+                base = 0 if cfg.get(s, "K0", None) is not None else 1
+                v = cfg.get(s, f"K{i + base}", None)
+                if v is None or v == "":
+                    return 0
+                try:
+                    v = int(v)
+                except (TypeError, ValueError):
+                    v = 0
+                return self.device_func_code(v) & 0x3F
+            return 0
+
+        self.handshake()                      # session pair (0x10/0x00) + 07 20
+        self.prime()
+        state = self.state_read()             # FUN_00430a10 opens with a read
+        p = (state[6] >> 2) & 3               # download targets the ACTIVE slot
+        sec, led, fire, usb_idx, dpi_level, dpi, en_bits, keynum = \
+            _cfg_for(p)
+        led_type = led["type"]
+        cycle = max(0, min(7, led["cycle_time"]))
+        bright = max(0, min(6, 7 - led["bright"])) if led["bright"] <= 6 \
+            else 0                            # DAT_0065a01c = 7 − UI slider
+
+        # 0x00/0x01 header — gen1 (PID 1440) writes ONE byte at addr 0x01
+        # (asm 0x431993: count=1, buf=local_130+1); byte1 = slot<<5 | verflag.
+        if self.gen == 0:
+            self._apply_page(0x00, bytes([
+                0x5A, (p & 3) << 5, 0xA5,
+                self.pid & 0xFF, (self.pid >> 8) & 0xFF,
+                self.vid & 0xFF, (self.vid >> 8) & 0xFF,
+                0x10 | (p & 3)]))
+        else:
+            self.memory_write(0x01, bytes([(p & 3) << 5 | 0x03]))
+
+        # 0x08..0x68 button-slot table (slots 1..13 per profile, stride 14)
+        self._apply_page(0x08, [slot_code(p, s) for s in range(1, 9)])
+        rec10 = [slot_code(p, 9), 0, 0, en_bits & 0x3F, 0x08]
+        for i in range(6):                    # nibble-packed stage codes
+            code = 0
+            if dpi[i]["enabled"]:
+                code = self.DPI_HW_CODES[self.dpi_index_from_ini(dpi[i]["dpi"])]
+            if i % 2 == 0:
+                rec10.append(code & 0x0F)
+            else:
+                rec10[-1] |= (code & 0x0F) << 4
+        self._apply_page(0x10, rec10)
+
+        # 0x18 profile config A — polling rate, fire time, LED summary
+        b4 = 0x80 | ((led_type & 7) << 4) | \
+            ((1 if led_type == 0x0C else 0) << 3) | \
+            (7 if led_type == 0x0D else cycle & 7)
+        self._apply_page(0x18, [
+            0x18 | dpi_level,                 # marker | current stage (b0&7)
+            en_bits & 0x3F,
+            fire & 0xFF, (fire >> 8) & 0xFF,
+            b4,
+            (led["cyc_7col_en"] & 0x7F) | (0x80 if self.gen else 0),
+            self.USB_SPEED_MASK[usb_idx],
+            0x00])                            # DAT_00658ee0 (always 0 here)
+
+        # 0x20/0x28/0x30 RGB nibbles for the 6 DPI stages (18 values 0..15)
+        vals = []
+        for d in dpi:
+            vals += [c & 0x0F for c in d["rgb"]]
+        self._apply_page(0x20, [vals[i] for i in range(8)])
+        self._apply_page(0x28, [vals[8 + i] if 8 + i < len(vals) else 0
+                                for i in range(8)])
+        rec30 = [vals[16] if len(vals) > 16 else 0,
+                 vals[17] if len(vals) > 17 else 0,
+                 led["cyc_7col_en"] & 0x7F,
+                 ((led_type & 8) << 4) & 0xFF,
+                 0, 0, 0, 0]
+        self._apply_page(0x30, rec30)
+
+        # 0x38 extended LED features + slots 10..12 + user color/brightness
+        sym = cfg.get_int(sec, "LED_FEATURE_SYMMETRY", 0) & 1
+        direc = cfg.get_int(sec, "LED_FEATURE_DIREC", 0) & 3
+        user_col = cfg.get_int(sec, "LED_USER_COLOR",
+                               cfg.get_int(sec, "LED_USER_COLER_EN", 0x0B))
+        self._apply_page(0x38, [
+            0, 0,
+            0x80 | (sym << 6) | (direc << 4) | (user_col & 0x0F),
+            slot_code(p, 10), slot_code(p, 11), slot_code(p, 12),
+            0x00,
+            ((bright & 7) << 4) & 0xFF])
+
+        # 0x40..0x68 remaining slots (13..48) + 'n' marker, zeros past KeyNum
+        self._apply_page(0x40, [0, 0, 0, 0x6E, slot_code(p, 13), 0, 0, 0])
+        for addr in (0x48, 0x50, 0x58, 0x60, 0x68):
+            self._apply_page(addr, bytes(8))
+
+        # 0x98 per-button DPI-cycle stage nibbles (app default: 0)
+        self._apply_page(0x98, bytes(8))
+
+        # macro directory — empty (no hardware-macro encoder yet)
+        mode_light = cfg.get_int(sec, "MODE_LIGHT", 0) & 1
+        self.memory_write(0x6E, bytes([0, 0]))
+        self._apply_page(0x70, [0, 0, 0, 0, 0, 0,
+                                (mode_light << 7) | (p & 3), 0x71])
+        self.memory_write(0x78, bytes([0, 0, 0]))
+        self.memory_write(0x7F, bytes([0]))
+
+        # 0xA0..0x2CF macro mapping table (560 bytes = 70 pages) — zeroed so
+        # stale entries from a previous Windows apply cannot fire
+        for i in range(70):
+            self._apply_page(0xA0 + i * 8, bytes(8))
+
+        # closing session pair (FUN_004287f0) — commits the image
+        self.send(0x18, bytes([0x10]))
+        self.send(0x18, bytes(6))
 
     def close(self):
         try:

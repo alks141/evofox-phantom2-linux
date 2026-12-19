@@ -70,10 +70,34 @@ saves (the port does).
   `07 20` handshake → `FUN_004268c0` (`07 16`, `07 15`) → `FUN_00430a10` state read
   (GetFeature incl. LED bit) → config download with VID/PID bytes in 0x5A/0xA5 framing
   (generation flag DAT_00653024).
-- **APPLY** (`FUN_00438c80`): writes all 4 `[ConfigN]` sections + CurConfig back to
-  config.ini **first** (no packets), then worker thread `FUN_0044e950` → `FUN_00430a10`:
-  per profile: button mappings + macro blobs via `07 18` page writes, then `07 10` per
-  button, `07 13` LED frames, `07 11`, `07 10 01 xx`.
+- **APPLY** (`FUN_00422970` spawns ini-save worker `FUN_00438c80` and the
+  download worker `FUN_0044e950` → `FUN_00430a10`): writes all 4 `[ConfigN]`
+  sections + CurConfig to config.ini, then the FULL onboard-memory image via
+  paged `07 18` writes (FUN_00428740 per 8-byte page: `07 18 03` ×8, `07 18 09`
+  commit, `07 18 00` end; B3 = byte offset, B4/B5 = byte address):
+
+  | addr | content |
+  |---|---|
+  | 0x00 (gen0) / **0x01 ×1 byte (gen1)** | header: `[slot<<5|verflag]` etc. (asm 0x431993) |
+  | 0x08 | button-slot codes 1–8 (profile 0 row of `DAT_006591af`, stride 14/profile) |
+  | 0x10 | slot 9, DPI enable bits b3, marker 0x08 b4, DPI stage codes nibble-packed b5–7 (`DAT_0065306c` idx→code) |
+  | 0x18 | **config A**: `18|cur_stage`, DPI enables, FIRE_TIME lo/hi, `0x80|(LED_TYPE&7)<<4|f<<3|cycle`, `CYC_7COL_EN&0x7F|gen*0x80`, **USB_SPEED mask {0,1,3,7}**, `DAT_00658ee0<<2` |
+  | 0x20/0x28/0x30 | per-stage RGB nibbles (18 values) + 7-color set bitset + LED type bit3 |
+  | 0x38 | LED features (`0x80|sym<<6|dir<<4|user_col`), slots 10–12, brightness `a01c&7<<4` |
+  | 0x40–0x68 | slots 13–48 (`0x40[3]='n'`=0x6E marker, DAT_006bedfc=14 buttons) |
+  | 0x98 | per-button DPI-cycle stage nibbles (`DAT_00659d40`) |
+  | 0x6E/0x70/0x78/0x7F | macro size, directory (per-profile offsets + `MODE_LIGHT<<7|slot`, magic **0x71**), end, terminator |
+  | 0xA0–0x2CF | macro mapping table, 10-byte entries at `p*0x8C + b*10` |
+  | 0x400+ | macro event streams (repeat word + delay/key/0xF6-move/0xF9-sub events, 8-byte pages, cap 0xF1F) |
+
+  then the closing session pair (FUN_004287f0: `07 18 10` + `07 18 00`),
+  Windows pointer-speed SPI calls, and `07 10` clears (`FUN_00448520`) when
+  SOFT_HARD_MAC=1. **No host→device profile-switch command exists** — the UI
+  tabs are UI-only; switching happens on-device (0x06 reports). UI editing
+  sends live packets only for stage colors (`07 14` + `07 13`), fire time
+  (`07 17`) and the side-LED bitmap (`07 16`); everything else rides APPLY.
+  Port coverage: full image except hardware-macro event streams (directory
+  written empty) — see INSTALL.md "What APPLY writes".
 - **Profile switch**: device report `06 03` (b2=(idx>>2)&3) → app writes
   `[Init] CurConfig`, reloads `FUN_0043e020`, re-sends `07 10` × buttons, `07 13` × 3,
   `07 11`.
@@ -87,8 +111,11 @@ saves (the port does).
 
 ## 4. Open items (could not be verified without hardware)
 
-1. Exact DPI CPI-value packet (DPI_SETn) — candidates `07 10 01 <v>` or 2-bit field in `07 13` B4.
-2. Dedicated polling-rate (USB_SPEED 0..3) packet.
+1. ~~DPI CPI-value packet~~ — RESOLVED: no dedicated packet; DPI stage codes
+   ride the 0x10 onboard record, index→code via DAT_0065306c; polling rate
+   rides 0x18 byte 6 (mask {0,1,3,7} for 125/250/500/1000 Hz).
+2. `07 0B` semantics — RESOLVED: soft-macro relative mouse move
+   (`dx_hi dx_lo dy_hi dy_lo`, sign by param 3..6), FUN_00422570 0xF6 branch.
 3. `07 18` page map (which slot/page holds mapping, macro and LED-reactive blobs).
 4. Exact bit layout of `07 13` B3 sub-flags and `07 14` packing order.
 5. Firmware handshake interleaving at startup (medium confidence).

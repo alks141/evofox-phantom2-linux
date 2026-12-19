@@ -2,7 +2,10 @@
 
 ## Requirements
 - Linux with Python 3.8+ and Tk (present on nearly every desktop distro)
-- Pillow (`pip3 install pillow`) — skin mask compositing (optional but recommended)
+- Pillow (`pip3 install pillow`) — **required**: the UI is a pixel replica of
+  the original skinned app and composites the skin JPEGs with it
+- Optional for macro Record: `pynput` (`pip3 install pynput`). Macro playback
+  uses the built-in uinput/XTest backends (no extra package).
 - For macro playback: write access to `/dev/uinput` (X11 **and** Wayland), or
   an X11 session for the XTest fallback
 
@@ -22,6 +25,27 @@ PID 1440/1E01) and to /dev/uinput. Log out/in once, or replug the mouse.
 ./run.sh --device /dev/hidraw1 # use a specific hidraw node
 ./run.sh --backend uinput      # force macro backend: auto | uinput | xtest
 ```
+
+The window is the ORIGINAL app's skin (1024×738, same JPEGs and the same
+control coordinates as the shipped `skin_*.ini` files): Button assignments,
+Macro, Performance and Backlight pages, profile tabs bottom-left,
+Import/Export/Reset and Apply/Cancel bottom-right. APPLY downloads the full
+onboard-memory image (same byte layout as the Windows app — polling rate,
+DPI stages/colors, fire time, LED config, button slots) and the mouse
+re-enumerates; a brief disconnect/reconnect after APPLY is expected.
+
+### What APPLY writes (verified against the decompile)
+- header (0x01), button-slot table (0x08–0x68), DPI/polling/fire/LED config
+  record (0x18), per-stage RGB pages (0x20–0x30), LED features (0x38),
+  per-button DPI-stage nibbles (0x98), empty macro directory (0x6E–0x7F),
+  zeroed macro mapping table (0xA0–0x2CF), closing session pair.
+- **Hardware-macro event streams are not uploaded yet** (the directory is
+  written empty); macros still record and play host-side. Button function
+  codes map from the ini exactly like the app (1-based `K1..K9` Windows keys
+  or the port's 0-based `K0..` keys — both read).
+- `config.ini [ConfigN] DPI_SETn` stores the **slider index 0..22**
+  (200..12800 DPI table), exactly like the Windows app; DPI numbers written
+  by older builds of this port are auto-converted.
 
 ## 3. Session notes
 - **X11**: everything works; macro playback uses uinput when permitted,
