@@ -15,12 +15,18 @@ Layout (ui_map.md §2.1):
                         MAC_SETTING=Macro, LED_SETTING=Backlight
   * footer            — CANCEL / APPLY
 
-Demo mode: the HID transport (device.push_config) is not wired yet; ctx.device
-is None and the app persists everything to data/config.ini only.
+Device mode: --probe / --any / --device select the hidraw transport. When a
+mouse is found, ctx.device is a Phantom2Device and APPLY pushes the config to
+it (feature reports; protocol in device.py / docs/PROTOCOL.md); otherwise the
+app stays in demo mode and persists to data/config.ini only.
 
 Usage:
-    python3 phantom2.py            # GUI
-    python3 phantom2.py --selftest # build UI, verify all pages, exit
+    python3 phantom2.py                        # GUI (auto-probe; demo mode if absent)
+    python3 phantom2.py --probe                # probe + 07 20 handshake, print, exit
+    python3 phantom2.py --any                  # accept any USB HID mouse
+    python3 phantom2.py --device /dev/hidraw1  # use a specific hidraw node
+    python3 phantom2.py --backend uinput       # macro backend: auto|uinput|xtest
+    python3 phantom2.py --selftest             # build UI, verify all pages, exit
 """
 from __future__ import annotations
 
@@ -63,17 +69,23 @@ STATUS_NO_DEVICE = "Device: not connected (demo mode)"
 class AppContext:
     """cfg mirror + lazy MacroPlayer + dirty flag + status line."""
 
-    def __init__(self, root: tk.Misc):
+    def __init__(self, root: tk.Misc, device=None, backend_pref: str = "auto"):
         self.root = root
         self.cfg = config_store.ConfigStore(os.path.join(DATA_DIR, "config.ini"))
-        self.device = None            # HID transport placeholder (protocol.py TODO)
+        self.device = device          # Phantom2Device, or None (demo mode)
+        self.backend_pref = backend_pref
         self._player = None           # MacroPlayer, created on first use
         self._macros = None           # macro list cache (data/constMacro.dat)
         self.dirty = False
         self.skin = self._load_skin()
         self.macro_path = os.path.join(DATA_DIR, "constMacro.dat")
         self.reset_path = os.path.join(DATA_DIR, "configReset.ini")
-        self.status_var = tk.StringVar(value=STATUS_NO_DEVICE)
+        if device:
+            status = (f"Device: {device.path} ({device.vid:04x}:{device.pid:04x})"
+                      " — APPLY pushes to the mouse")
+        else:
+            status = STATUS_NO_DEVICE
+        self.status_var = tk.StringVar(value=status)
 
     # -- skin ---------------------------------------------------------------
     @staticmethod
@@ -106,10 +118,12 @@ class AppContext:
         return self._player is not None
 
     def get_player(self):
-        """MacroPlayer with inject backend; raises if no backend available."""
+        """MacroPlayer with the configured injection backend (auto|uinput|xtest)."""
         if self._player is None:
+            import inject
             import macro_player
-            self._player = macro_player.MacroPlayer()   # may raise (no uinput/X11)
+            self._player = macro_player.MacroPlayer(
+                backend=inject.create_backend(self.backend_pref))
         return self._player
 
     # -- Apply / Cancel ---------------------------------------------------------------
@@ -138,7 +152,7 @@ class AppContext:
 # Main window
 # ==============================================================================
 class Phantom2App(tk.Tk):
-    def __init__(self):
+    def __init__(self, device=None, backend_pref: str = "auto"):
         super().__init__()
         self.title(WINDOW_TITLE)
         self.geometry("960x620")
@@ -146,7 +160,7 @@ class Phantom2App(tk.Tk):
         self.configure(bg=BG)
         pages.apply_dark_style(self)
 
-        self.ctx = AppContext(self)
+        self.ctx = AppContext(self, device=device, backend_pref=backend_pref)
         self._pages = {}          # tab index -> Page instance (lazy)
         self._cur_tab = -1
         self._tab_bars = []
@@ -351,8 +365,6 @@ class Phantom2App(tk.Tk):
                 names.append(TABS[i][2].__name__)
             if self.ctx.cfg.profile_count < 1:
                 raise AssertionError("profile_count is zero")
-            if self.ctx.device is not None:
-                raise AssertionError("device must be None in demo mode")
         except Exception:
             traceback.print_exc()
             print("SELFTEST FAILED")
@@ -369,9 +381,45 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="EvoFox Phantom 2 configurator (Linux port)")
     ap.add_argument("--selftest", action="store_true",
                     help="build the UI, verify all pages construct, then exit")
+    ap.add_argument("--probe", action="store_true",
+                    help="probe for the mouse, send the 07 20 handshake, exit")
+    ap.add_argument("--any", action="store_true",
+                    help="accept any USB HID mouse (device-matching override)")
+    ap.add_argument("--device", metavar="PATH",
+                    help="use a specific hidraw node (e.g. /dev/hidraw1)")
+    ap.add_argument("--backend", choices=("auto", "uinput", "xtest"),
+                    default="auto",
+                    help="macro playback backend (default: auto — uinput, else XTest)")
     args = ap.parse_args(argv)
+
+    if args.probe:
+        import device as device_mod
+        if args.device:
+            dev = device_mod.Phantom2Device(args.device, device_mod.VID, 0)
+            print(f"opened {dev.path} directly")
+        else:
+            dev = device_mod.Phantom2Device.find(any_mouse=args.any)
+        if dev is None:
+            print("PROBE FAILED — no usable device (see diagnostics above)")
+            return 1
+        print(f"found {dev.path} VID:PID={dev.vid:04x}:{dev.pid:04x}")
+        dev.handshake()
+        print("handshake 07 20 sent OK — PROBE OK")
+        dev.close()
+        return 0
+
+    device = None
+    if not args.selftest:
+        try:
+            import device as device_mod
+            if args.device:
+                device = device_mod.Phantom2Device(args.device, device_mod.VID, 0)
+            else:
+                device = device_mod.Phantom2Device.find(any_mouse=args.any)
+        except Exception as e:
+            print(f"[device] {e} — continuing in demo mode")
     try:
-        app = Phantom2App()
+        app = Phantom2App(device=device, backend_pref=args.backend)
     except Exception:
         traceback.print_exc()
         return 1

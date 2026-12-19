@@ -36,15 +36,22 @@ import struct
 VID = 0x30FA
 PIDS = (0x1440, 0x1E01)
 
-# hidraw ioctls: HIDIOCSFEATURE/HIDIOCGFEATURE = _IOC(dir,'H',nr,len)
-def _hid_ioctl(nr: int, size: int) -> int:
-    return (3 << 30) | (size << 16) | (0x48 << 8) | nr
+# hidraw ioctls (linux/hidraw.h): _IOC(dir,'H',nr,size), dir: 1=W 2=R 3=W|R.
+# Kernel header: HIDIOCSFEATURE and HIDIOCGFEATURE are BOTH
+# _IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06/0x07, len) — verified against
+# /usr/include/linux/hidraw.h (do not "fix" GFEATURE to plain _IOR).
+def _hid_ioctl(nr: int, size: int, direction: int = 3) -> int:
+    return (direction << 30) | (size << 16) | (0x48 << 8) | nr
 
 def _cs_feature(size: int) -> int:
     return _hid_ioctl(0x06, size)
 
 def _cg_feature(size: int) -> int:
     return _hid_ioctl(0x07, size)
+
+# HIDIOCGRAWINFO = _IOR('H', 0x03, struct hidraw_devinfo{__u32 bustype,
+# __s16 vendor, __s16 product}) — used by the /dev/hidraw* discovery fallback.
+_HIDIOCGRAWINFO = _hid_ioctl(0x03, 8, direction=2)
 
 REPORT_ID = 0x07
 REPORT_LEN = 8
@@ -58,49 +65,148 @@ class Phantom2Device:
 
     # ---- enumeration ------------------------------------------------------
     @classmethod
-    def find(cls, any_mouse: bool = False):
-        """Return the config-interface hidraw device (or None).
-
-        The mouse exposes two hidraw nodes (see dmesg on real hardware):
-          hidraw0  HID_NAME "INSTANT USB GAMING MOUSE"           (input iface 0)
-          hidraw1  HID_NAME "INSTANT USB GAMING MOUSE Keyboard"  (vendor iface 1)
-        Feature reports (report ID 0x07) belong to the vendor interface, so we
-        prefer the node whose name marks it as the non-input interface and fall
-        back to any matching node with a warning.
-        """
-        candidates = []
-        for devdir in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-            uev, name = os.path.join(devdir, "device/uevent"), ""
-            info = {}
+    def _scan_sysfs_class(cls, sysfs: str, diag: list, dev_root: str = "/dev"):
+        """Tier 1: /sys/class/hidraw/hidraw*/device/{uevent,name}."""
+        out = []
+        for devdir in sorted(glob.glob(os.path.join(sysfs, "class/hidraw/hidraw*"))):
+            hid_id, name, err = "", "", []
             try:
-                for line in open(uev):
-                    if "=" in line:
-                        k, v = line.strip().split("=", 1)
-                        info[k] = v
+                for line in open(os.path.join(devdir, "device/uevent")):
+                    if line.startswith("HID_ID="):
+                        hid_id = line.strip().split("=", 1)[1]
+            except OSError as e:
+                err.append(f"uevent: {e.strerror or e}")
+            try:
                 name = open(os.path.join(devdir, "device/name")).read().strip()
+            except OSError as e:
+                err.append(f"name: {e.strerror or e}")
+            parts = hid_id.split(":")
+            vid = pid = None
+            if len(parts) == 3:
+                try:
+                    vid, pid = int(parts[1], 16), int(parts[2], 16)
+                except ValueError:
+                    pass
+            out.append({"node": os.path.join(dev_root, os.path.basename(devdir)),
+                        "vid": vid, "pid": pid, "name": name,
+                        "tier": "sysfs-class", "err": err})
+            diag.append(f"{os.path.basename(devdir)}  HID_ID={hid_id or '?'}  "
+                        f"name={name!r}" + (f"  ({'; '.join(err)})" if err else ""))
+        return out
+
+    @classmethod
+    def _scan_sysfs_bus(cls, sysfs: str, diag: list, dev_root: str = "/dev"):
+        """Tier 2: /sys/bus/hid/devices/*/{uevent,name} + hidraw child."""
+        out = []
+        for devdir in sorted(glob.glob(os.path.join(sysfs, "bus/hid/devices/*"))):
+            try:
+                hid_id = next((l.strip().split("=", 1)[1]
+                               for l in open(os.path.join(devdir, "uevent"))
+                               if l.startswith("HID_ID=")), "")
             except OSError:
                 continue
-            parts = info.get("HID_ID", "").split(":")     # 0003:000030FA:00001440
+            parts = hid_id.split(":")
             if len(parts) != 3:
                 continue
             try:
                 vid, pid = int(parts[1], 16), int(parts[2], 16)
             except ValueError:
                 continue
-            if any_mouse or (vid == VID and pid in PIDS):
-                # /sys/class/hidraw/hidrawN -> /dev/hidrawN
-                dev_node = "/dev/" + os.path.basename(devdir)
-                candidates.append((dev_node, vid, pid, name))
+            try:
+                name = open(os.path.join(devdir, "name")).read().strip()
+            except OSError:
+                name = ""
+            for hr in sorted(glob.glob(os.path.join(devdir, "hidraw/hidraw*"))):
+                out.append({"node": os.path.join(dev_root, os.path.basename(hr)),
+                            "vid": vid, "pid": pid, "name": name,
+                            "tier": "sysfs-bus", "err": []})
+                diag.append(f"{os.path.basename(hr)}  HID_ID={hid_id}  "
+                            f"name={name!r}  (via bus/hid)")
+        return out
+
+    @classmethod
+    def _scan_dev_ioctl(cls, dev_root: str, diag: list):
+        """Tier 3: /dev/hidraw* + HIDIOCGRAWINFO — needs no sysfs at all."""
+        import fcntl
+        out = []
+        for node in sorted(glob.glob(os.path.join(dev_root, "hidraw*")), key=len):
+            try:
+                fd = os.open(node, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError as e:
+                diag.append(f"{os.path.basename(node)}  open: {e.strerror or e}")
+                continue
+            try:
+                raw = fcntl.ioctl(fd, _HIDIOCGRAWINFO, b"\x00" * 8)
+                bustype, vid, pid = struct.unpack("<Ihh", raw)
+                diag.append(f"{os.path.basename(node)}  ioctl: bustype={bustype} "
+                            f"vid={vid & 0xFFFF:04x} pid={pid & 0xFFFF:04x}")
+                if bustype == 3:                       # BUS_USB
+                    out.append({"node": node, "vid": vid & 0xFFFF,
+                                "pid": pid & 0xFFFF, "name": "",
+                                "tier": "dev-ioctl", "err": []})
+            except OSError as e:
+                diag.append(f"{os.path.basename(node)}  ioctl: {e.strerror or e}")
+            finally:
+                os.close(fd)
+        return out
+
+    @classmethod
+    def find(cls, any_mouse: bool = False, sysfs_root: str = "/sys",
+             dev_root: str = "/dev"):
+        """Locate and open the config-interface hidraw device (or None).
+
+        Three independent discovery tiers, so one broken assumption (sysfs
+        layout quirk, missing uevent attrs — as hit on Void 6.18) cannot hide
+        the mouse:
+          1. /sys/class/hidraw/hidraw*/device/{uevent,name}
+          2. /sys/bus/hid/devices/*/hidraw/hidrawN
+          3. /dev/hidraw* + HIDIOCGRAWINFO ioctl (works without sysfs)
+        The mouse exposes two interfaces (hidraw0 = input, hidraw1 = vendor
+        "Keyboard" config interface); the config one is preferred by name.
+        On a miss, a diagnostic dump of every node seen is printed — include
+        it in bug reports.
+        """
+        diag: list[str] = []
+        seen = cls._scan_sysfs_class(sysfs_root, diag, dev_root)
+        candidates = [c for c in seen if c["vid"] is not None and
+                      (any_mouse or (c["vid"] == VID and c["pid"] in PIDS))]
         if not candidates:
+            seen += cls._scan_sysfs_bus(sysfs_root, diag, dev_root)
+            candidates = [c for c in seen if c["tier"] == "sysfs-bus" and
+                          (any_mouse or (c["vid"] == VID and c["pid"] in PIDS))]
+        if not candidates:
+            seen += cls._scan_dev_ioctl(dev_root, diag)
+            candidates = [c for c in seen if c["tier"] == "dev-ioctl" and
+                          (any_mouse or (c["vid"] == VID and c["pid"] in PIDS))]
+        if not candidates:
+            print(f"[device] no matching hidraw device (VID {VID:04X}, "
+                  f"PIDs {[hex(p) for p in PIDS]})")
+            print("[device] hidraw nodes seen:")
+            if diag:
+                print("\n".join("[device]   " + l for l in diag))
+            else:
+                print("[device]   (none — /sys/class/hidraw and /dev/hidraw* "
+                      "are both empty)")
+            print("[device] hints: `lsusb` should show 30fa:1440; check "
+                  "`ls -l /dev/hidraw*`; install 99-phantom2.rules and replug")
             return None
-        # prefer the vendor/config interface (name not ending in plain "Mouse")
         config = [c for c in candidates
-                  if "keyboard" in c[3].lower() or "vendor" in c[3].lower()]
-        pick = config[0] if config else candidates[0]
+                  if "keyboard" in c["name"].lower()
+                  or "vendor" in c["name"].lower()]
+        order = config + [c for c in candidates if c not in config]
         if not config:
-            print("[device] WARNING: only the mouse input interface found; "
-                  "feature reports may fail — expect the 'Keyboard' interface")
-        return cls(*pick[:3])
+            print("[device] WARNING: vendor/config interface not identified by "
+                  f"name; trying {order[0]['node']} first")
+        for c in order:
+            try:
+                return cls(c["node"], c["vid"], c["pid"])
+            except OSError as e:
+                print(f"[device] {c['node']} ({c['vid']:04x}:{c['pid']:04x}) "
+                      f"found but cannot open: {e.strerror or e}")
+        print("[device] matching device(s) seen but none openable — install "
+              "99-phantom2.rules, replug (or `udevadm trigger`), or retry "
+              "with sudo")
+        return None
 
     # ---- feature reports ----------------------------------------------------
     def send(self, cmd: int, payload: bytes = b"") -> None:
@@ -213,12 +319,23 @@ class Phantom2Device:
 
 
 if __name__ == "__main__":
-    dev = Phantom2Device.find(any_mouse="--any" in __import__("sys").argv)
-    if dev is None:
-        print("no matching hidraw device (VID %04X, PIDs %s)" % (VID, [hex(p) for p in PIDS]))
-        print("plug in the mouse, install 99-phantom2.rules, or retry with --any")
+    import sys
+    argv = sys.argv[1:]
+    dev_path = None
+    if "--device" in argv:
+        i = argv.index("--device")
+        if i + 1 >= len(argv):
+            print("usage: device.py [--any] [--device /dev/hidrawN]")
+            raise SystemExit(2)
+        dev_path = argv[i + 1]
+    if dev_path:
+        dev = Phantom2Device(dev_path, VID, 0)
+        print(f"opened {dev.path} directly")
     else:
-        print(f"found {dev.path} VID:PID={dev.vid:04x}:{dev.pid:04x}")
-        dev.handshake()
-        print("handshake 07 20 sent OK")
-        dev.close()
+        dev = Phantom2Device.find(any_mouse="--any" in argv)
+    if dev is None:
+        raise SystemExit(1)
+    print(f"found {dev.path} VID:PID={dev.vid:04x}:{dev.pid:04x}")
+    dev.handshake()
+    print("handshake 07 20 sent OK")
+    dev.close()

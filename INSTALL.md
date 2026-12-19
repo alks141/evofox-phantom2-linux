@@ -16,9 +16,11 @@ PID 1440/1E01) and to /dev/uinput. Log out/in once, or replug the mouse.
 
 ## 2. Run
 ```bash
-./run.sh              # normal GUI
-./run.sh --probe      # device check only: sends handshake 07 20, prints reply
-./run.sh --any        # also accept any USB HID mouse (device matching override)
+./run.sh                       # normal GUI — auto-probes, demo mode if no mouse
+./run.sh --probe               # device check only: handshake 07 20 + diagnostics
+./run.sh --any                 # also accept any USB HID mouse (matching override)
+./run.sh --device /dev/hidraw1 # use a specific hidraw node
+./run.sh --backend uinput      # force macro backend: auto | uinput | xtest
 ```
 
 ## 3. Session notes
@@ -28,11 +30,16 @@ PID 1440/1E01) and to /dev/uinput. Log out/in once, or replug the mouse.
   as a Wayland client (Tk); macro playback uses **uinput** — kernel-level
   injection the compositor treats like a real device. XTest is intentionally
   never used on native Wayland (it would only reach XWayland windows).
-- `XDG_SESSION_TYPE` is auto-detected; override with `--backend uinput|xtest`.
+- `XDG_SESSION_TYPE` is auto-detected; override with `--backend uinput` or
+  `--backend xtest` (type the value only — `|` in docs just means "or").
 
 ## 4. Troubleshooting
-- "No matching hidraw device": check `lsusb` for `30fa:1440`; if your Phantom 2
-  revision shows another PID, run `./run.sh --any` and file the pair you see.
+- "no matching hidraw device": the probe prints a diagnostic dump of every
+  hidraw node it saw (HID_ID, interface name, ioctl results) — include that
+  output when reporting an issue. Check `lsusb` shows `30fa:1440` and
+  `ls -l /dev/hidraw*`; if your unit shows another PID, run `./run.sh --any`
+  and report the pair. Discovery uses three tiers (sysfs class → sysfs bus →
+  raw /dev/hidraw* ioctls), so one broken sysfs assumption can't hide it.
 - Macro Test Play does nothing: you lack uinput permission → recheck step 1,
   or run under X11 once (XTest fallback).
 - Font boxes for Chinese macro names: install `fonts-noto-cjk`.

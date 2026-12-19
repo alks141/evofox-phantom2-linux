@@ -61,16 +61,23 @@ sudo cp 99-phantom2.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger   # or replug the mouse
 
 # 2. run
-./run.sh                # full GUI
-./run.sh --probe        # device check only: handshake 07 20 + reply — safe first test
+./run.sh                # full GUI — auto-probes the mouse, demo mode if absent
+./run.sh --probe        # probe only: handshake 07 20 + diagnostics — safe first test
 ./run.sh --any          # accept any USB HID mouse (matching override)
-./run.sh --backend uinput|xtest   # force macro-injection backend
+./run.sh --device /dev/hidraw1    # use a specific hidraw node
+./run.sh --backend uinput         # force macro backend (auto | uinput | xtest)
 ```
 
 Requirements: Python 3.8+ with Tk, Pillow (`pip3 install pillow`), and for
 macro playback write access to `/dev/uinput` (the udev rule grants it) — or
 an X11 session for the XTest fallback. See [INSTALL.md](INSTALL.md) for
 troubleshooting (incl. Void Linux / elogind notes).
+
+If `--probe` can't find the mouse it prints a diagnostic dump of every hidraw
+node seen (HID_ID, interface name, ioctl results) — include that output when
+filing an issue. Device discovery runs through three independent tiers
+(`/sys/class/hidraw` → `/sys/bus/hid` → raw `/dev/hidraw*` ioctls), so a
+single sysfs quirk can't hide the mouse.
 
 ## Repo layout
 
