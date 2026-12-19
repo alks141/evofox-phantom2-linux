@@ -58,11 +58,12 @@ saves.
 ```bash
 # 1. permissions (mouse hidraw + uinput)
 sudo cp 99-phantom2.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger   # or replug the mouse
+sudo udevadm control --reload && sudo udevadm trigger   # then REPLUG the mouse
 
 # 2. run
 ./run.sh                # full GUI — auto-probes the mouse, demo mode if absent
-./run.sh --probe        # probe only: handshake 07 20 + diagnostics — safe first test
+./run.sh --probe        # probe only: tests every interface + handshake — safe first test
+./run.sh --trace --probe          # also dump every HID feature report
 ./run.sh --any          # accept any USB HID mouse (matching override)
 ./run.sh --device /dev/hidraw1    # use a specific hidraw node
 ./run.sh --backend uinput         # force macro backend (auto | uinput | xtest)
@@ -74,10 +75,12 @@ an X11 session for the XTest fallback. See [INSTALL.md](INSTALL.md) for
 troubleshooting (incl. Void Linux / elogind notes).
 
 If `--probe` can't find the mouse it prints a diagnostic dump of every hidraw
-node seen (HID_ID, interface name, ioctl results) — include that output when
+node seen (HID_ID, usage, phys, ioctl results) — include that output when
 filing an issue. Device discovery runs through three independent tiers
-(`/sys/class/hidraw` → `/sys/bus/hid` → raw `/dev/hidraw*` ioctls), so a
-single sysfs quirk can't hide the mouse.
+(`/sys/class/hidraw` → `/sys/bus/hid` → raw `/dev/hidraw*` ioctls), and the
+config interface is identified the same way the Windows app does it: by the
+vendor collection (UsagePage 1, Usage 0xFF00) in the HID report descriptor.
+`--trace` prints every feature report on the wire.
 
 ## Repo layout
 

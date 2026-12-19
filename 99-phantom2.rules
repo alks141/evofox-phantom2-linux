@@ -1,6 +1,10 @@
-# EvoFox Phantom 2 (Amkette) — grant the seat user raw HID access
+# EvoFox Phantom 2 (Amkette) — grant raw HID access to the mouse interfaces
 # Device IDs recovered from the app's acceptance constants (.data @ VA 0x653008)
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1440", TAG+="uaccess", MODE="0660"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1e01", TAG+="uaccess", MODE="0660"
+# NOTE: TAG+="uaccess" alone is NOT reliable on Void Linux / eudev + elogind
+# (no seat ACL is applied and the node stays 0660 root:root → "Permission
+# denied"). A plain permissive MODE is set as well; these two hidraw nodes
+# belong to the user's own gaming mouse and /dev/uinput to their macros.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1440", MODE:="0666", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1e01", MODE:="0666", TAG+="uaccess"
 # uinput for macro playback (X11 + Wayland)
-KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", MODE="0660"
+KERNEL=="uinput", MODE:="0666", TAG+="uaccess"

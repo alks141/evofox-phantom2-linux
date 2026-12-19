@@ -135,7 +135,11 @@ class AppContext:
                 self.device.push_config(self.cfg)
             except Exception as e:            # never lose the INI write on push errors
                 err = str(e)
-        self.cfg.save()
+        try:
+            self.cfg.save()
+        except Exception as e:                # e.g. root-owned data/ from a sudo run
+            err = f"{err}; " if err else ""
+            err += f"config save failed: {e}"
         self.dirty = False
         return err
 
@@ -390,28 +394,70 @@ def main(argv=None):
     ap.add_argument("--backend", choices=("auto", "uinput", "xtest"),
                     default="auto",
                     help="macro playback backend (default: auto — uinput, else XTest)")
+    ap.add_argument("--trace", action="store_true",
+                    help="log every HID feature report on the wire")
     args = ap.parse_args(argv)
 
+    import device as device_mod
+    device_mod.TRACE = args.trace
+
+    if os.geteuid() == 0:
+        print("[warn] running as root — prefer fixing the udev rule instead; "
+              "data files may become root-owned: "
+              "sudo chown -R $(id -un):$(id -gn) phantom2_app/data")
+
     if args.probe:
-        import device as device_mod
         if args.device:
             dev = device_mod.Phantom2Device(args.device, device_mod.VID, 0)
             print(f"opened {dev.path} directly")
+            cands = [{"node": dev.path, "vid": dev.vid, "pid": dev.pid,
+                      "vendor": None, "name": "", "phys": ""}]
         else:
-            dev = device_mod.Phantom2Device.find(any_mouse=args.any)
-        if dev is None:
-            print("PROBE FAILED — no usable device (see diagnostics above)")
+            cands = device_mod.Phantom2Device.enumerate(any_mouse=args.any)
+        if not cands:
+            print("PROBE FAILED — no matching device (see diagnostics above)")
             return 1
-        print(f"found {dev.path} VID:PID={dev.vid:04x}:{dev.pid:04x}")
-        dev.handshake()
-        print("handshake 07 20 sent OK — PROBE OK")
-        dev.close()
+        print(f"[probe] {len(cands)} matching interface(s); testing each:")
+        working = []
+        for c in cands:
+            tag = f"{c['node']} ({c['vid']:04x}:{c['pid']:04x})"
+            if c.get("vendor"):
+                tag += "  <vendor-usage config interface>"
+            elif c.get("vendor") is False:
+                tag += "  (input interface)"
+            try:
+                dev = device_mod.Phantom2Device(c["node"], c["vid"], c["pid"])
+            except OSError as e:
+                print(f"[probe] {tag}  open FAILED: {e.strerror or e} "
+                      "(udev rule not applied?)")
+                continue
+            try:
+                dev.handshake()
+                dev.prime()
+                state = dev.state_read()
+                slot = (state[6] >> 2) & 3
+                print(f"[probe] {tag}  handshake OK, state {state.hex(' ')} "
+                      f"(profile slot {slot})")
+                working.append((dev, c))
+            except (IOError, OSError) as e:
+                dev.close()
+                print(f"[probe] {tag}  handshake FAILED: {e}")
+        if not working:
+            print("PROBE FAILED — interfaces seen but none usable (see above)")
+            return 1
+        vendor_ok = [w for w in working if w[1].get("vendor")]
+        dev, c = (vendor_ok or working)[0]
+        for d, _ in working:
+            if d is not dev:
+                d.close()
+        where = " (vendor-usage)" if c.get("vendor") else ""
+        print(f"PROBE OK — using {dev.path} "
+              f"({dev.vid:04x}:{dev.pid:04x}){where}")
         return 0
 
     device = None
     if not args.selftest:
         try:
-            import device as device_mod
             if args.device:
                 device = device_mod.Phantom2Device(args.device, device_mod.VID, 0)
             else:

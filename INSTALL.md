@@ -34,12 +34,30 @@ PID 1440/1E01) and to /dev/uinput. Log out/in once, or replug the mouse.
   `--backend xtest` (type the value only — `|` in docs just means "or").
 
 ## 4. Troubleshooting
-- "no matching hidraw device": the probe prints a diagnostic dump of every
-  hidraw node it saw (HID_ID, interface name, ioctl results) — include that
-  output when reporting an issue. Check `lsusb` shows `30fa:1440` and
-  `ls -l /dev/hidraw*`; if your unit shows another PID, run `./run.sh --any`
-  and report the pair. Discovery uses three tiers (sysfs class → sysfs bus →
-  raw /dev/hidraw* ioctls), so one broken sysfs assumption can't hide it.
+- "open FAILED: Permission denied" (probe/GUI as your user): the udev rule did
+  not apply. `uaccess` alone is unreliable on Void/eudev+elogind, so the rule
+  also sets `MODE:="0666"`. Re-copy the rule, run
+  `sudo udevadm control --reload && sudo udevadm trigger`, then **unplug and
+  replug the mouse** (trigger alone is not always enough for hidraw nodes).
+  Verify with `ls -l /dev/hidraw*` (expect `crw-rw-rw-` on the phantom's
+  nodes). If you ever ran `sudo ./run.sh`, fix ownership once:
+  `sudo chown -R $(id -un):$(id -gn) phantom2_app/data`
+- "no matching hidraw device": the probe prints a dump of every hidraw node
+  it saw (HID_ID, usage, phys, ioctl results) — include that output when
+  reporting an issue. Check `lsusb` shows `30fa:1440`; if your unit shows
+  another PID, run `./run.sh --any` and report the pair. Discovery uses
+  three tiers (sysfs class → sysfs bus → raw /dev/hidraw* ioctls).
+- **Which interface is used**: the app only talks to the interface whose HID
+  report descriptor declares the vendor collection (UsagePage 1, Usage
+  0xFF00) — exactly the check the Windows app makes. `./run.sh --probe`
+  tests every matching interface, prints each one's state reply, and picks
+  the vendor one.
+- "APPLY changes nothing on the mouse": run `./run.sh --trace --probe` and
+  the GUI with `--trace`; every feature report is printed as
+  `[wire] Set/Get ...`. Compare against docs/PROTOCOL.md and include the
+  dump in your report. Note the mouse briefly re-enumerates after a
+  successful onboard-memory commit — a quick disconnect/reconnect after
+  APPLY is expected.
 - Macro Test Play does nothing: you lack uinput permission → recheck step 1,
   or run under X11 once (XTest fallback).
 - Font boxes for Chinese macro names: install `fonts-noto-cjk`.
