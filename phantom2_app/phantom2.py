@@ -411,7 +411,8 @@ def main(argv=None):
             dev = device_mod.Phantom2Device(args.device, device_mod.VID, 0)
             print(f"opened {dev.path} directly")
             cands = [{"node": dev.path, "vid": dev.vid, "pid": dev.pid,
-                      "vendor": None, "name": "", "phys": ""}]
+                      "vendor": None, "vendor_read": False, "tlcs": [],
+                      "name": "", "phys": "", "err": []}]
         else:
             cands = device_mod.Phantom2Device.enumerate(any_mouse=args.any)
         if not cands:
@@ -421,8 +422,11 @@ def main(argv=None):
         working = []
         for c in cands:
             tag = f"{c['node']} ({c['vid']:04x}:{c['pid']:04x})"
-            if c.get("vendor"):
-                tag += "  <vendor-usage config interface>"
+            tlcs = c.get("tlcs") or []
+            if (0x01, 0xFF01) in tlcs:
+                tag += "  <config 0xFF01 — command channel>"
+            elif (0x01, 0xFF00) in tlcs:
+                tag += "  <read 0xFF00>"
             elif c.get("vendor") is False:
                 tag += "  (input interface)"
             try:
@@ -439,8 +443,8 @@ def main(argv=None):
                 print(f"[probe] {tag}  handshake OK, state {state.hex(' ')} "
                       f"(profile slot {slot})")
                 working.append((dev, c))
-            except (IOError, OSError) as e:
-                dev.close()
+            except Exception as e:                 # any per-candidate failure
+                dev.close()                        #  must not kill the probe
                 print(f"[probe] {tag}  handshake FAILED: {e}")
         if not working:
             print("PROBE FAILED — interfaces seen but none usable (see above)")
@@ -450,7 +454,7 @@ def main(argv=None):
         for d, _ in working:
             if d is not dev:
                 d.close()
-        where = " (vendor-usage)" if c.get("vendor") else ""
+        where = " (config 0xFF01)" if c.get("vendor") else ""
         print(f"PROBE OK — using {dev.path} "
               f"({dev.vid:04x}:{dev.pid:04x}){where}")
         return 0

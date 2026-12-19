@@ -8,9 +8,14 @@ comments), see docs/PROTOCOL.md.
 
 Wire format: 8-byte HID feature reports on the VENDOR interface only:
     [0x07][cmd][p0..p5]
-The Windows app accepts only interfaces whose top-level report-descriptor
-collection is UsagePage 1 (Generic Desktop) + Usage 0xFF00 (vendor-defined)
-— FUN_00429670. Linux port: the same test on /sys/.../report_descriptor.
+The Windows app opens TWO handles on TWO vendor collections of the config
+interface (decompiled enumeration, callers of FUN_00429670/HidP_GetCaps):
+    UsagePage 1 + Usage 0xFF00 -> GENERIC_READ  handle (interrupt-IN reports)
+    UsagePage 1 + Usage 0xFF01 -> GENERIC_WRITE handle (ALL 07 XX commands)
+On Linux one USB interface = one hidraw node hosting all its top-level
+collections, so the config node is the one whose report descriptor contains
+0xFF01 (usually 0xFF00 too). Same test implemented on
+/sys/.../report_descriptor.
 
 Commands (all verified against the decompiled senders):
   07 20 00 ..       handshake / enter-config — FUN_00418890 first runs the
@@ -86,11 +91,24 @@ def _cg_feature(size: int) -> int:
 _HIDIOCGRAWINFO = _hid_ioctl(0x03, 8, direction=2)
 
 
-def _hid_top_usage(data: bytes):
-    """Parse a HID report descriptor up to the first Collection and return
-    (usage_page, usage) — the same test the Windows app applies (FUN_00429670:
-    UsagePage==1 && Usage==0xFF00 marks the vendor/config interface)."""
+def _hid_top_usages(data: bytes) -> list:
+    """Walk a HID report descriptor and return the (usage_page, usage) of
+    every TOP-LEVEL collection, in order.
+
+    The Windows app opens TWO handles on TWO vendor collections (enumeration
+    decompile ~line 24003, callers of FUN_00429670/HidP_GetCaps):
+        UsagePage 1 + Usage 0xFF00 -> GENERIC_READ handle  (DAT_006597d4,
+        interrupt-IN 0x06 reports via ReadFile)
+        UsagePage 1 + Usage 0xFF01 -> GENERIC_WRITE handle (DAT_006597d0,
+        ALL 07 XX feature reports via HidD_SetFeature/GetFeature)
+    On Linux one USB interface = one hidraw node hosting all its top-level
+    collections (e.g. keyboard + 0xFF00 + 0xFF01), so the config node is the
+    one whose descriptor contains 0xFF01. Parsing must therefore keep going
+    past the first Collection and track nesting depth.
+    """
+    out = []
     page = usage = None
+    depth = 0
     i = 0
     while i < len(data):
         b = data[i]
@@ -101,15 +119,26 @@ def _hid_top_usage(data: bytes):
             continue
         size = (b & 0x03) or (4 if b & 0x03 == 3 else 0)
         tag = b & 0xFC
-        if tag == 0xA0:                                # main: Collection — stop
-            break                                      #  (0xA1 & 0xFC == 0xA0!)
-        val = int.from_bytes(data[i + 1:i + 1 + size], "little")
-        if tag == 0x04:                                # global: Usage Page
-            page = val
-        elif tag == 0x08:                              # local: Usage
-            usage = val
+        if tag == 0xA0:                                # main: Collection
+            if depth == 0:
+                out.append((page, usage))
+            depth += 1
+        elif b == 0xC0:                                # main: End Collection
+            depth = max(0, depth - 1)
+            if depth == 0:
+                usage = None                           # local items reset
+        elif depth == 0 and tag == 0x04:               # global: Usage Page
+            page = int.from_bytes(data[i + 1:i + 1 + size], "little")
+        elif depth == 0 and tag == 0x08:               # local: Usage
+            usage = int.from_bytes(data[i + 1:i + 1 + size], "little")
         i += 1 + size
-    return page, usage
+    return out
+
+
+def _hid_top_usage(data: bytes):
+    """First top-level collection as (usage_page, usage) — compat wrapper."""
+    tlcs = _hid_top_usages(data)
+    return tlcs[0] if tlcs else (None, None)
 
 
 class Phantom2Device:
@@ -138,11 +167,11 @@ class Phantom2Device:
                 name = open(os.path.join(devdir, "device/name")).read().strip()
             except OSError as e:
                 err.append(f"name: {e.strerror or e}")   # absent on Void 6.18
-            page = usage = None
+            tlcs = []
             try:
                 desc = open(os.path.join(devdir, "device/report_descriptor"),
                             "rb").read()
-                page, usage = _hid_top_usage(desc)
+                tlcs = _hid_top_usages(desc)
             except OSError as e:
                 err.append(f"report_descriptor: {e.strerror or e}")
             parts = hid_id.split(":")
@@ -152,16 +181,21 @@ class Phantom2Device:
                     vid, pid = int(parts[1], 16), int(parts[2], 16)
                 except ValueError:
                     pass
-            vendor = page == 0x01 and usage == 0xFF00     # FUN_00429670 test
+            # Windows acceptance: two vendor collections on page 1 — 0xFF01
+            # is the WRITE (config command) collection, 0xFF00 the READ one.
+            cfg_wr = (0x01, 0xFF01) in tlcs
+            cfg_rd = (0x01, 0xFF00) in tlcs
             out.append({"node": os.path.join(dev_root, os.path.basename(devdir)),
                         "vid": vid, "pid": pid, "name": name, "phys": phys,
-                        "vendor": vendor, "usage": (page, usage),
+                        "vendor": cfg_wr, "vendor_read": cfg_rd, "tlcs": tlcs,
                         "tier": "sysfs-class", "err": err})
+            tlc_txt = " ".join(
+                f"{p if p is None else hex(p)}/{u if u is None else hex(u)}"
+                for p, u in tlcs) or "?"
             diag.append(f"{os.path.basename(devdir)}  HID_ID={hid_id or '?'}  "
-                        f"usage={page if page is None else hex(page)}/"
-                        f"{usage if usage is None else hex(usage)}  "
-                        f"phys={phys or '?'}  name={name!r}"
-                        + ("  <vendor-usage>" if vendor else "")
+                        f"tlcs=[{tlc_txt}]  phys={phys or '?'}  name={name!r}"
+                        + ("  <config 0xFF01>" if cfg_wr else "")
+                        + ("  <read 0xFF00>" if cfg_rd else "")
                         + (f"  ({'; '.join(err)})" if err else ""))
         return out
 
@@ -193,7 +227,7 @@ class Phantom2Device:
             for hr in sorted(glob.glob(os.path.join(devdir, "hidraw/hidraw*"))):
                 out.append({"node": os.path.join(dev_root, os.path.basename(hr)),
                             "vid": vid, "pid": pid, "name": name, "phys": phys,
-                            "vendor": False, "usage": (None, None),
+                            "vendor": False, "vendor_read": False, "tlcs": [],
                             "tier": "sysfs-bus", "err": []})
                 diag.append(f"{os.path.basename(hr)}  HID_ID={hid_id}  "
                             f"phys={phys or '?'}  name={name!r}  (via bus/hid)")
@@ -218,8 +252,8 @@ class Phantom2Device:
                 if bustype == 3:                       # BUS_USB
                     out.append({"node": node, "vid": vid & 0xFFFF,
                                 "pid": pid & 0xFFFF, "name": "", "phys": "",
-                                "vendor": False, "usage": (None, None),
-                                "tier": "dev-ioctl", "err": []})
+                                "vendor": False, "vendor_read": False,
+                                "tlcs": [], "tier": "dev-ioctl", "err": []})
             except OSError as e:
                 diag.append(f"{os.path.basename(node)}  ioctl: {e.strerror or e}")
             finally:
@@ -266,7 +300,8 @@ class Phantom2Device:
                 "vendor" in c["name"].lower()
             phys_key = c["phys"].endswith("/input1") or \
                 c["phys"].endswith("/input1:1")
-            c["rank"] = (0 if c["vendor"] else 1,
+            c["rank"] = (0 if c["vendor"] else 1,        # has 0xFF01 (config write)
+                         0 if c.get("vendor_read") else 1,  # has 0xFF00 (read)
                          0 if phys_key else 1,
                          0 if name_key else 1,
                          tier_order[c["tier"]], c["node"])
@@ -282,8 +317,18 @@ class Phantom2Device:
             return None
         best = candidates[0]
         if not best["vendor"] and len(candidates) > 1:
-            print("[device] WARNING: vendor (0xFF00) interface not identified; "
-                  f"trying {best['node']} first — check ./run.sh --probe output")
+            for c in candidates:
+                tlcs = c.get("tlcs") or []
+                tlc_txt = " ".join(
+                    f"{p if p is None else hex(p)}/{u if u is None else hex(u)}"
+                    for p, u in tlcs) or ("descriptor unreadable"
+                                          if c.get("err") else "no descriptor")
+                print(f"[device] {c['node']}: tlcs=[{tlc_txt}] "
+                      f"phys={c['phys'] or '?'}"
+                      + (f" ({'; '.join(c['err'])})" if c.get("err") else ""))
+            print("[device] WARNING: config collection (0xFF01) not "
+                  f"identified; trying {best['node']} first — check "
+                  "./run.sh --probe output")
         for c in candidates:
             try:
                 return cls(c["node"], c["vid"], c["pid"])
@@ -311,12 +356,14 @@ class Phantom2Device:
             raise IOError(f"SetFeature {buf.hex(' ')} failed: {exc}")
 
     def recv(self) -> bytes:
-        """GetFeature report 07 — reply payload starts at byte 1 (B1)."""
+        """GetFeature report 07 — reply payload starts at byte 1 (B1).
+        NOTE: fcntl.ioctl takes POSITIONAL-ONLY args (mutate_flag is the 4th
+        positional) — a mutate=True keyword raises TypeError on real devices."""
         import fcntl
         buf = bytearray(REPORT_LEN)
         buf[0] = REPORT_ID
         try:
-            fcntl.ioctl(self.fd, _cg_feature(REPORT_LEN), buf, mutate=True)
+            fcntl.ioctl(self.fd, _cg_feature(REPORT_LEN), buf)  # mutate default
         except OSError as exc:
             raise IOError(f"GetFeature failed: {exc}")
         _trace(f"Get {bytes(buf).hex(' ')}")

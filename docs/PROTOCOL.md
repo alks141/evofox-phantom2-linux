@@ -10,11 +10,18 @@ Addresses below refer to the decompiled image (ImageBase 0x400000).
 The real device confirms the analysis: `30fa:1440`, Product **"USB GAMING MOUSE "**,
 Manufacturer **"INSTANT"**, two HID interfaces —
 `0003:30FA:1440.x002` input0 **hidraw0** (mouse) and `0003:30FA:1440.x003`
-input1 **hidraw1** ("… **Keyboard**", also hiddev0). The vendor/config
-interface is the **second one** (hidraw1): all 0x07 feature reports go there
-(`device.py::find()` auto-selects it). Note the observed 5-second
-disconnect/reconnect cycles when settings are pushed — config commit causes
-re-enumeration, so reopen the device after saves (the port does).
+input1 **hidraw1** ("… **Keyboard**", also hiddev0). The config interface is
+the **second one** (hidraw1) and it hosts **three top-level collections**:
+keyboard, plus two vendor ones the Windows app opens as separate handles
+(decompiled enumeration, callers of FUN_00429670/HidP_GetCaps, ~line 24003):
+UsagePage 1 + **Usage 0xFF00 → GENERIC_READ handle** `DAT_006597d4`
+(interrupt-IN reports), UsagePage 1 + **Usage 0xFF01 → GENERIC_WRITE handle**
+`DAT_006597d0` — and ALL `07 XX` feature reports go through `DAT_006597d0`,
+i.e. the **0xFF01 collection**. On Linux both collections live on the same
+hidraw node; `device.py::find()` picks the node whose report descriptor
+contains 0xFF01. Note the observed 5-second disconnect/reconnect cycles when
+settings are pushed — config commit causes re-enumeration, so reopen the
+device after saves (the port does).
 
 ## 1. Transport
 
@@ -23,7 +30,7 @@ re-enumeration, so reopen the device after saves (the port does).
 | I/O | **8-byte HID feature reports only** (`HidD_SetFeature`/`HidD_GetFeature`, no WriteFile) | imports + FUN_004268c0 |
 | Report ID | **0x07** (byte 0 of every report) | senders set DAT_00659488 = 7 before every call |
 | Layout | `[0x07][cmd][p0..p5]` | global buffer DAT_00659488..DAT_0065948F, handle DAT_006597d0 |
-| Length gate | `HIDP_CAPS.FeatureReportByteLength`, caps filter UsagePage==1 && Usage==0xFF00 | FUN_00429670 (HidP_GetCaps) |
+| Length gate | `HIDP_CAPS.FeatureReportByteLength`; accepted top-level collections: UsagePage 1 + Usage **0xFF00** (read handle) and 1 + **0xFF01** (write handle, command channel) | FUN_00429670 callers, decompile lines 24003/24017 |
 | Device→host | interrupt-IN reports, ID **0x06**; b1: 1=DPI+, 2=DPI−, 3=profile switch, b2=(idx>>2)&3 | read thread FUN_0042d4b0 |
 | VID/PID | **0x30FA / 0x1440** (accepted pair from .data globals DAT_00653008/0c/10); 0x1E01 likely 2nd-gen PID | `.data` @ VA 0x653008 (raw offset 0x251408) |
 | Generation flag | DAT_00653024 = 2 selects config-download framing 0x5A/0xA5 | FUN_00430a10 |

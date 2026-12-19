@@ -47,11 +47,12 @@ PID 1440/1E01) and to /dev/uinput. Log out/in once, or replug the mouse.
   reporting an issue. Check `lsusb` shows `30fa:1440`; if your unit shows
   another PID, run `./run.sh --any` and report the pair. Discovery uses
   three tiers (sysfs class → sysfs bus → raw /dev/hidraw* ioctls).
-- **Which interface is used**: the app only talks to the interface whose HID
-  report descriptor declares the vendor collection (UsagePage 1, Usage
-  0xFF00) — exactly the check the Windows app makes. `./run.sh --probe`
-  tests every matching interface, prints each one's state reply, and picks
-  the vendor one.
+- **Which interface is used**: the config interface hosts three top-level HID
+  collections; the Windows app sends all commands through the one with
+  UsagePage 1 + Usage **0xFF01** (and reads reports via a second one, 0xFF00).
+  The port picks the node whose report descriptor contains 0xFF01, and
+  `./run.sh --probe` tests every matching interface, printing each one's
+  state reply.
 - "APPLY changes nothing on the mouse": run `./run.sh --trace --probe` and
   the GUI with `--trace`; every feature report is printed as
   `[wire] Set/Get ...`. Compare against docs/PROTOCOL.md and include the

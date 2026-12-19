@@ -75,12 +75,13 @@ an X11 session for the XTest fallback. See [INSTALL.md](INSTALL.md) for
 troubleshooting (incl. Void Linux / elogind notes).
 
 If `--probe` can't find the mouse it prints a diagnostic dump of every hidraw
-node seen (HID_ID, usage, phys, ioctl results) — include that output when
-filing an issue. Device discovery runs through three independent tiers
-(`/sys/class/hidraw` → `/sys/bus/hid` → raw `/dev/hidraw*` ioctls), and the
-config interface is identified the same way the Windows app does it: by the
-vendor collection (UsagePage 1, Usage 0xFF00) in the HID report descriptor.
-`--trace` prints every feature report on the wire.
+node seen (HID_ID, top-level collections, phys, ioctl results) — include that
+output when filing an issue. Device discovery runs through three independent
+tiers (`/sys/class/hidraw` → `/sys/bus/hid` → raw `/dev/hidraw*` ioctls), and
+the config interface is identified the same way the Windows app does it: the
+node whose HID report descriptor contains the vendor collection with
+UsagePage 1 + Usage 0xFF01 (the command channel) — 0xFF00 is its read
+sibling. `--trace` prints every feature report on the wire.
 
 ## Repo layout
 
